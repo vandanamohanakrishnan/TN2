@@ -1,0 +1,16 @@
+name = "tn-police-command"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+[assets]
+directory = "./static"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "tnpolice-db"
+database_id = "REPLACE_WITH_D1_ID"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "FILES"
+bucket_name = "tnpolice-docs"

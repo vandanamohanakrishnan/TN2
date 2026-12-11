@@ -1,0 +1,38 @@
+// Integration tests against a running `wrangler dev` (default http://127.0.0.1:8787)
+const B = process.env.BASE || "http://127.0.0.1:8787"; let n = 0;
+const call = async (p, o = {}, t) => { const r = await fetch(B + p, { ...o, headers: { ...(o.json ? { "Content-Type": "application/json" } : {}), ...(t ? { Authorization: "Bearer " + t } : {}), ...(o.headers || {}) }, body: o.json ? JSON.stringify(o.json) : o.body }); const ct = r.headers.get("content-type") || ""; return [r.status, ct.includes("json") ? await r.json() : Buffer.from(await r.arrayBuffer())] };
+const ok = (c, m) => { if (!c) { console.error("FAIL:", m); process.exit(1) } n++ };
+const login = async (u, p) => (await call("/api/login", { method: "POST", json: { username: u, password: p } }))[1].token;
+ok((await call("/api/dashboard"))[0] === 401, "auth required");
+ok((await call("/api/login", { method: "POST", json: { username: "admin", password: "x" } }))[0] === 401, "bad login");
+const A = await login("admin", "Admin@123"), D = await login("district", "District@123"), S = await login("sho", "Sho@123"), O = await login("officer", "Officer@123"), R = await login("records", "Records@123");
+let [s, d] = await call("/api/dashboard", {}, A); ok(s === 200 && d.kpi.stations === 24 && d.kpi.personnel > 1000 && d.months.length === 12, "admin dashboard");
+[s, d] = await call("/api/dashboard", {}, D); ok(d.kpi.stations === 3, "district scope"); [s, d] = await call("/api/dashboard", {}, S); ok(d.kpi.stations === 1, "station scope");
+[s, d] = await call("/api/dashboard?district=2", {}, A); ok(d.kpi.stations === 3, "district filter");
+[s, d] = await call("/api/firs?page=2&q=Theft&from=2020-01-01", {}, A); ok(s === 200 && d.pages > 0, "fir search/paginate");
+[s, d] = await call("/api/personnel?station=1", {}, O); ok(d.rows[0].phone === "••••••", "officer phone masked");
+ok((await call("/api/firs", { method: "POST", json: { fir_no: "X" } }, A))[0] === 400, "validation");
+[s, d] = await call("/api/firs", { method: "POST", json: { fir_no: "FIR/T/1", reg_date: "2026-01-01", station_id: 1, complainant: "Secret Name", status: "Registered" } }, R); ok(s === 200, "records creates FIR"); const fid = d.id;
+[s, d] = await call("/api/firs?q=FIR/T/1", {}, A); ok(d.rows[0].complainant === "Secret Name", "encrypted field round-trips");
+ok((await call("/api/firs", { method: "POST", json: { fir_no: "FIR/T/1", reg_date: "2026-01-01", station_id: 1, complainant: "a" } }, A))[0] === 409, "duplicate");
+ok((await call("/api/firs", { method: "POST", json: { fir_no: "FIR/T/2", reg_date: "2026-01-01", station_id: 20, complainant: "a" } }, D))[0] === 403, "out-of-district write blocked");
+ok((await call(`/api/firs/${fid}`, { method: "PUT", json: { fir_no: "FIR/T/1", reg_date: "2026-01-02", station_id: 1, complainant: "Secret Name", status: "Closed" } }, A))[0] === 200, "update");
+ok((await call("/api/firs", { method: "POST", json: { fir_no: "FIR/T/3", reg_date: "2026-01-01", station_id: 1, complainant: "a" } }, O))[0] === 403, "officer cannot create FIR");
+ok((await call(`/api/firs/${fid}`, { method: "DELETE" }, S))[0] === 403, "SHO cannot delete"); ok((await call(`/api/firs/${fid}`, { method: "DELETE" }, A))[0] === 200, "admin delete");
+// documents: create, upload, versions, download, track
+[s, d] = await call("/api/documents", { method: "POST", json: { ref_no: "DOC-T1", title: "T", category: "Case Files", station_id: 1 } }, R); const did = d.id; ok(s === 200, "doc create");
+const pdf = Buffer.from("%PDF-1.4 test");
+ok((await call(`/api/documents/${did}/file`, { method: "PUT", headers: { "X-File-Name": "a.pdf" }, body: Buffer.from("not pdf") }, R))[0] === 400, "magic bytes enforced");
+ok((await call(`/api/documents/${did}/file`, { method: "PUT", headers: { "X-File-Name": "a.exe" }, body: pdf }, R))[0] === 400, "ext enforced");
+ok((await call(`/api/documents/${did}/file`, { method: "PUT", headers: { "X-File-Name": "a.pdf" }, body: pdf }, R))[0] === 200, "upload v1"); ok((await call(`/api/documents/${did}/file`, { method: "PUT", headers: { "X-File-Name": "b.pdf" }, body: Buffer.concat([pdf, Buffer.from("2")]) }, R))[0] === 200, "upload v2");
+[s, d] = await call(`/api/documents/${did}/versions`, {}, R); ok(d.length === 2, "version history"); [s, d] = await call(`/api/documents/${did}/file?v=1`, {}, A); ok(s === 200 && d.toString() === "%PDF-1.4 test", "download v1");
+ok((await call(`/api/documents/${did}/track`, { method: "POST", json: { status: "Pending Verification", note: "not on shelf" } }, R))[0] === 200, "report missing");
+ok((await call(`/api/documents/${did}/track`, { method: "POST", json: { status: "Confirmed Missing" } }, R))[0] === 403, "records cannot verify"); ok((await call(`/api/documents/${did}/track`, { method: "POST", json: { status: "Confirmed Missing" } }, S))[0] === 200, "SHO verifies");
+[s, d] = await call("/api/documents?unavail=1&q=DOC-T1", {}, A); ok(d.total === 1 && d.rows[0].availability === "Confirmed Missing", "tracking list");
+ok((await call(`/api/documents/${did}`, { method: "DELETE" }, A))[0] === 200, "doc delete");
+[s, d] = await call("/api/search?q=Chennai", {}, A); ok(s === 200 && d.stations.length > 0, "global search");
+[s, d] = await call("/api/notifications", {}, S); ok(d.length > 0, "notifications"); ok((await call("/api/audit", {}, S))[0] === 403 && (await call("/api/audit", {}, A))[0] === 200, "audit restricted");
+ok((await call("/api/users", { method: "POST", json: { username: "u" + Date.now(), password: "Str0ngPassw0rd", role: "officer", station_id: 2 } }, A))[0] === 200, "create user");
+ok((await call("/api/password", { method: "POST", json: { old: "Sho@123", new: "weak" } }, S))[0] === 400, "weak password rejected");
+ok((await call("/"))[0] === 200 && (await call("/app.js"))[0] === 200, "static assets");
+console.log(`ALL ${n} CHECKS PASSED`);
